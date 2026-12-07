@@ -7,7 +7,14 @@ final class ScreensTest: XCTestCase {
     var any: XCUIElementQuery { app.descendants(matching: .any) }
     var board: XCUIApplication { XCUIApplication(bundleIdentifier: "com.apple.springboard") }
 
-    override func setUp() { continueAfterFailure = true; app.launch() }
+    override func setUp() {
+        continueAfterFailure = true; app.launch()
+        let ask = app.buttons["السماح"].firstMatch
+        if ask.waitForExistence(timeout: 6) {
+            ask.tap(); let full = board.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'Full'")).firstMatch
+            if full.waitForExistence(timeout: 10) { full.tap() }; shot("00-permission"); sleep(2)
+        }
+    }
 
     func test1Main() {
         shot("01-home"); tap(app.buttons["theme"]); shot("02-home-dark"); tap(app.buttons["theme"])
