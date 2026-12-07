@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct MaaridiApp: App {
     @StateObject private var prefs = Prefs()
+    init() { SelfTest.seed() }
     @StateObject private var photos = PhotoLibrary()
     @StateObject private var files = FileStore()
     @StateObject private var walls = WallpaperStore()
@@ -36,6 +37,7 @@ struct RootView: View {
     @EnvironmentObject private var vault: VaultStore
     @EnvironmentObject private var toast: ToastCenter
     @State private var tab = AppTab.home
+    @Namespace private var ns
     @State private var selecting = false
     @State private var cover = Cover()
 
@@ -48,6 +50,7 @@ struct RootView: View {
                 WallpapersView().tag(AppTab.walls).toolbarVisibility(.hidden, for: .tabBar)
                 FilesView().tag(AppTab.files).toolbarVisibility(.hidden, for: .tabBar)
             }
+            VStack { Spacer(); LinearGradient(colors: [Color(0xF3F5F4, 0x142238, lightAlpha: 0, darkAlpha: 0), Color(0xF3F5F4, 0x142238)], startPoint: .top, endPoint: .bottom).frame(height: 110) }.ignoresSafeArea().allowsHitTesting(false)
             VStack(spacing: 10) {
                 Spacer()
                 ToastView()
@@ -60,7 +63,18 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             vault.lock(); if prefs.appLock || prefs.hideInSwitcher { cover.show(locked: prefs.appLock, prefs) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in files.reload(); cover.wake() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            if prefs.hideInSwitcher && SystemPrompt.active == 0 { cover.show(locked: false, prefs) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in cover.wake(auto: true) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in files.reload() }
+        .onOpenURL { u in
+            guard u.isFileURL else { return }
+            Task {
+                let n = await files.add([u]); tab = .files; toast.show(n == 1 ? "أُضيف الملف إلى معرضي" : "تعذّرت إضافة الملف")
+                let inbox = FileStore.root.appendingPathComponent("Inbox"); if n == 1, FileStore.path(u).hasPrefix(FileStore.path(inbox) + "/") { try? FileManager.default.removeItem(at: u) }
+            }
+        }
         .onChange(of: tab) { prefs.tap() }
     }
 
@@ -74,7 +88,7 @@ struct RootView: View {
                     }
                     .frame(maxWidth: .infinity).frame(height: 60)
                     .foregroundStyle(tab == t ? Theme.pillText : Theme.dim)
-                    .background { if tab == t { RoundedRectangle(cornerRadius: 25, style: .continuous).fill(Theme.pill) } }
+                    .background { if tab == t { RoundedRectangle(cornerRadius: 25, style: .continuous).fill(Theme.pill).matchedGeometryEffect(id: "pill", in: ns) } }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -83,9 +97,7 @@ struct RootView: View {
             }
         }
         .padding(5)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
-        .overlay { GlassEdge(radius: 30) }
-        .shadow(color: .black.opacity(0.14), radius: 16, y: 8)
+        .background(BarFill())
         .animation(.snappy(duration: 0.25), value: tab)
     }
 }
@@ -95,21 +107,24 @@ struct RootView: View {
     private var window: UIWindow?
     private var locked = false
     private var asking = false
+    private var autoAsk = false
 
     func show(locked: Bool, _ prefs: Prefs) {
-        self.locked = self.locked || locked
+        if locked { self.locked = true; autoAsk = true }
         if window == nil {
             guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
             let w = UIWindow(windowScene: scene); w.windowLevel = .alert + 1; window = w
             if prefs.theme != "auto" { w.overrideUserInterfaceStyle = prefs.theme == "dark" ? .dark : .light }
         }
-        window?.rootViewController = UIHostingController(rootView: CoverView(locked: self.locked) { [weak self] in self?.wake() }.environmentObject(prefs))
+        window?.rootViewController = UIHostingController(rootView: CoverView(locked: self.locked) { [weak self] in self?.wake(auto: false) }.environmentObject(prefs))
         window?.isHidden = false
-        if locked, UIApplication.shared.applicationState != .background { wake() }
+        if locked, UIApplication.shared.applicationState == .active { wake(auto: true) }
     }
-    func wake() {
+    /// Asks by itself once per return to the app; after a cancel the button asks again.
+    func wake(auto: Bool) {
         guard window != nil, !asking else { return }
-        guard locked else { hide(); return }
+        guard locked, !Biometrics.noPasscode else { locked = false; hide(); return }
+        if auto { guard autoAsk else { return }; autoAsk = false }
         asking = true
         Task { let ok = await Biometrics.authenticate("فتح معرضي"); asking = false; if ok { locked = false; hide() } }
     }

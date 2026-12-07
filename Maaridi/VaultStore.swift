@@ -38,7 +38,7 @@ struct VaultItem: Codable, Identifiable, Equatable {
         if isOpen { return .open }
         let c = LAContext()
         guard c.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return .needsPhrase }
-        guard (try? await c.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "فتح الخزنة الخاصة")) == true else { return .cancelled }
+        guard await SystemPrompt.during({ (try? await c.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "فتح الخزنة الخاصة")) == true }) else { return .cancelled }
         guard let k = VaultKeychain.load(c) else { return .needsPhrase }
         return open(k) ? .open : .needsPhrase
     }
@@ -64,6 +64,8 @@ struct VaultItem: Codable, Identifiable, Equatable {
     /// Copies every original resource (Live Photo video and edits too), so restoring brings back the same item.
     func add(_ a: PHAsset) async throws {
         guard let key else { throw VaultCrypto.Failure.damaged }
+        // iOS removes a whole burst with its main photo, and only that photo could be saved here.
+        guard a.burstIdentifier == nil else { throw VaultCrypto.Failure.damaged }
         let res = PHAssetResource.assetResources(for: a); guard !res.isEmpty else { throw VaultCrypto.Failure.damaged }
         var item = VaultItem(kind: a.mediaType == .video ? .video : .photo, name: res[0].originalFilename, date: a.creationDate, favorite: a.isFavorite, lat: a.location?.coordinate.latitude, lon: a.location?.coordinate.longitude, duration: a.duration)
         let thumb = await PhotoLibrary.thumbnail(a, side: 600, network: true)?.jpegData(compressionQuality: 0.8)
@@ -117,13 +119,15 @@ struct VaultItem: Codable, Identifiable, Equatable {
     /// A readable copy for Quick Look. It is erased when the vault locks.
     func preview(_ i: VaultItem) async throws -> URL { guard let p = main(i), let u = try await unpack(i, [p]).first else { throw VaultCrypto.Failure.damaged }; return u }
 
-    func restore(_ i: VaultItem, files: FileStore) async throws {
+    /// Returns false when iOS took back only the main version. The vault then keeps its full copy.
+    func restore(_ i: VaultItem, files: FileStore) async throws -> Bool {
+        var whole = true
         if i.kind == .file {
-            guard let u = try await unpack(i, i.parts).first, files.add([u]) == 1 else { throw VaultCrypto.Failure.damaged }
+            guard let u = try await unpack(i, i.parts).first, await files.add([u]) == 1 else { throw VaultCrypto.Failure.damaged }
         } else {
             var parts = i.parts
-            if !PHAssetCreationRequest.supportsAssetResourceTypes(parts.map { NSNumber(value: $0.type) }) {
-                guard let m = main(i) else { throw VaultCrypto.Failure.damaged }; var one = m; one.type = (i.kind == .video ? PHAssetResourceType.video : .photo).rawValue; parts = [one]
+            if parts.count > 1, !PHAssetCreationRequest.supportsAssetResourceTypes(parts.map { NSNumber(value: $0.type) }) {
+                whole = false; guard let m = main(i) else { throw VaultCrypto.Failure.damaged }; var one = m; one.type = (i.kind == .video ? PHAssetResourceType.video : .photo).rawValue; parts = [one]
                 if m.type == PHAssetResourceType.photo.rawValue, let v = i.parts.first(where: { $0.type == PHAssetResourceType.pairedVideo.rawValue }) { parts.append(v) }
             }
             let urls = try await unpack(i, parts), list = Array(zip(parts, urls))
@@ -134,7 +138,96 @@ struct VaultItem: Codable, Identifiable, Equatable {
             }
             for u in urls { try? FileManager.default.removeItem(at: u.deletingLastPathComponent()) }
         }
-        try drop(i)
+        if whole { try drop(i) }
+        return whole
     }
     func delete(_ i: VaultItem) { try? drop(i) }
+
+    // MARK: Recovery phrase and backup
+
+    func changePhrase(_ phrase: String) async throws {
+        guard let key else { throw VaultCrypto.Failure.damaged }
+        let salt = try VaultCrypto.random(16), rounds = 600_000, w = await Task.detached { VaultCrypto.derive(phrase, salt: salt, rounds: rounds) }.value
+        try JSONEncoder().encode(KeyFile(salt: salt, rounds: rounds, wrapped: AES.GCM.seal(key.withUnsafeBytes { Data($0) }, using: w).combined!)).write(to: keyFile, options: .atomic)
+    }
+
+    /// One file holding the vault exactly as it is stored: already encrypted, opened by the recovery phrase.
+    func backup() async throws -> URL {
+        guard isOpen else { throw VaultCrypto.Failure.damaged }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd-HHmm"
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("Maaridi-Vault-\(f.string(from: .now)).maaridivault")
+        var names = ["key.json", "index.enc"]; for i in items { names += (i.parts.map(\.file) + ["thumb"]).map { "\(i.id.uuidString)/\($0)" } }
+        let list = names
+        try await Task.detached { try VaultArchive.pack(Self.dir, list, to: out) }.value; return out
+    }
+
+    /// Brings back a backup. With no vault yet it becomes the vault; otherwise its items are added to the open one.
+    func restoreBackup(_ url: URL, phrase: String) async throws -> Int {
+        let fm = FileManager.default, box = Self.temp.appendingPathComponent(UUID().uuidString); defer { try? fm.removeItem(at: box) }
+        try await Task.detached {
+            let s = url.startAccessingSecurityScopedResource(); defer { if s { url.stopAccessingSecurityScopedResource() } }
+            var e: NSError?, inner: Error?; NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &e) { u in do { try VaultArchive.unpack(u, to: box) } catch { inner = error } }
+            if let x = e ?? inner { throw x }
+        }.value
+        let f = try JSONDecoder().decode(KeyFile.self, from: Data(contentsOf: box.appendingPathComponent("key.json"))); guard (1...5_000_000).contains(f.rounds) else { throw VaultCrypto.Failure.damaged }
+        let w = await Task.detached { VaultCrypto.derive(phrase, salt: f.salt, rounds: f.rounds) }.value
+        guard let raw = try? AES.GCM.open(AES.GCM.SealedBox(combined: f.wrapped), using: w) else { throw VaultArchive.Failure.phrase }
+        let old = SymmetricKey(data: raw), theirs = try JSONDecoder().decode([VaultItem].self, from: AES.GCM.open(AES.GCM.SealedBox(combined: Data(contentsOf: box.appendingPathComponent("index.enc"))), using: old))
+        for i in theirs { for p in i.parts where !fm.fileExists(atPath: box.appendingPathComponent(i.id.uuidString).appendingPathComponent(p.file).path) { throw VaultCrypto.Failure.damaged } }
+        if !exists {
+            try? fm.removeItem(at: Self.dir); try fm.createDirectory(at: Self.dir.deletingLastPathComponent(), withIntermediateDirectories: true); try fm.moveItem(at: box, to: Self.dir)
+            exists = true; guard open(old) else { throw VaultCrypto.Failure.damaged }; VaultKeychain.save(old); return theirs.count
+        }
+        guard let key else { throw VaultCrypto.Failure.damaged }
+        var n = 0
+        for i in theirs.reversed() where !items.contains(where: { $0.id == i.id }) {
+            let from = box.appendingPathComponent(i.id.uuidString), home = Self.dir.appendingPathComponent(i.id.uuidString)
+            do {
+                try await Task.detached {
+                    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+                    for p in i.parts { let t = box.appendingPathComponent("plain"); defer { try? FileManager.default.removeItem(at: t) }; try VaultCrypto.decrypt(from.appendingPathComponent(p.file), to: t, key: old); try VaultCrypto.encrypt(t, to: home.appendingPathComponent(p.file), key: key) }
+                    if let d = try? Data(contentsOf: from.appendingPathComponent("thumb")), let x = try? AES.GCM.open(AES.GCM.SealedBox(combined: d), using: old) { try AES.GCM.seal(x, using: key).combined!.write(to: home.appendingPathComponent("thumb"), options: .completeFileProtection) }
+                }.value
+                try insert(i); n += 1
+            } catch { try? fm.removeItem(at: home); throw error }
+        }
+        return n
+    }
+    #if DEBUG
+    func wipe() { lock(); try? FileManager.default.removeItem(at: Self.dir); exists = false }
+    #endif
+}
+
+/// A plain container: magic, then for each file its name, length and bytes.
+enum VaultArchive {
+    enum Failure: LocalizedError { case format, phrase; var errorDescription: String? { self == .phrase ? "كلمة الاسترداد غير صحيحة." : "هذا الملف ليس نسخة سليمة من خزنة معرضي." } }
+    private static let magic = Data("MAARIDI-VAULT-1".utf8)
+    private static func bytes(_ n: UInt64) -> Data { withUnsafeBytes(of: n.littleEndian) { Data($0) } }
+
+    static func pack(_ dir: URL, _ names: [String], to out: URL) throws {
+        FileManager.default.createFile(atPath: out.path, contents: nil); let o = try FileHandle(forWritingTo: out); defer { try? o.close() }
+        try o.write(contentsOf: magic)
+        for n in names {
+            let u = dir.appendingPathComponent(n); if n.hasSuffix("/thumb"), !FileManager.default.fileExists(atPath: u.path) { continue }
+            let i = try FileHandle(forReadingFrom: u); defer { try? i.close() }; let size = try i.seekToEnd(); try i.seek(toOffset: 0)
+            try o.write(contentsOf: bytes(UInt64(n.utf8.count))); try o.write(contentsOf: Data(n.utf8)); try o.write(contentsOf: bytes(size))
+            var more = true; while more { try autoreleasepool { let d = try i.read(upToCount: 1 << 20) ?? Data(); more = !d.isEmpty; try o.write(contentsOf: d) } }
+        }
+        try o.write(contentsOf: bytes(0)); try o.synchronize()
+    }
+
+    static func unpack(_ src: URL, to dir: URL) throws {
+        let i = try FileHandle(forReadingFrom: src); defer { try? i.close() }; let fm = FileManager.default
+        func take(_ n: Int) throws -> Data { let d = try i.read(upToCount: n) ?? Data(); guard d.count == n else { throw Failure.format }; return d }
+        func number() throws -> UInt64 { try take(8).enumerated().reduce(UInt64(0)) { $0 | UInt64($1.element) << (8 * UInt64($1.offset)) } }
+        guard try take(magic.count) == magic else { throw Failure.format }; try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        while true {
+            let l = try number(); if l == 0 { return }; guard l < 100, let n = String(data: try take(Int(l)), encoding: .utf8) else { throw Failure.format }
+            // Only the names a vault uses are accepted, so a crafted file cannot write elsewhere.
+            guard n.wholeMatch(of: #/key\.json|index\.enc|[0-9A-F-]{36}/([0-9]{1,3}\.enc|thumb)/#) != nil else { throw Failure.format }
+            let u = dir.appendingPathComponent(n); try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard fm.createFile(atPath: u.path, contents: nil) else { throw Failure.format }; let o = try FileHandle(forWritingTo: u); defer { try? o.close() }
+            var left = try number(); while left > 0 { try autoreleasepool { let d = try take(Int(min(left, 1 << 20))); try o.write(contentsOf: d); left -= UInt64(d.count) } }
+        }
+    }
 }

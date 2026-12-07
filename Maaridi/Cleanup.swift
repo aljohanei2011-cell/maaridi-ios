@@ -37,6 +37,11 @@ struct SimilarSet: Identifiable { let id: String; let best: PHAsset; let extra: 
         }
     }
     func stop() { task?.cancel() }
+    func keep(_ a: PHAsset, in s: SimilarSet) {
+        guard let i = similar.firstIndex(where: { $0.id == s.id }) else { return }
+        picked.remove(a.localIdentifier); sizes[s.best.localIdentifier] = PhotoLibrary.bytes(s.best)
+        similar[i] = SimilarSet(id: s.id, best: a, extra: (s.best.isFavorite ? [] : [s.best]) + s.extra.filter { $0.localIdentifier != a.localIdentifier })
+    }
 
     /// Photos taken within 20 seconds of each other.
     nonisolated static func bursts(_ l: [PHAsset]) -> [[PHAsset]] {
@@ -45,6 +50,12 @@ struct SimilarSet: Identifiable { let id: String; let best: PHAsset; let extra: 
             if let p = run.last?.creationDate, let d = a.creationDate, abs(p.timeIntervalSince(d)) <= 20, run.count < 12 { run.append(a) } else { if run.count > 1 { out.append(run) }; run = [a] }
         }
         if run.count > 1 { out.append(run) }; return out
+    }
+    /// How crisp the edges are. A blurred or shaky photo scores lower.
+    nonisolated static func sharpness(_ c: CGImage) -> Double {
+        let n = 160; var px = [UInt8](repeating: 0, count: n * n)
+        px.withUnsafeMutableBytes { b in if let x = CGContext(data: b.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) { x.interpolationQuality = .high; x.draw(c, in: CGRect(x: 0, y: 0, width: n, height: n)) } }
+        var sum = 0.0; for y in 1..<n - 1 { for x in 1..<n - 1 { let i = y * n + x, v = 4 * Int(px[i]) - Int(px[i - 1]) - Int(px[i + 1]) - Int(px[i - n]) - Int(px[i + n]); sum += Double(v * v) } }; return sum
     }
     /// A 64-bit outline of the picture: is each cell brighter than the one beside it?
     nonisolated static func outline(_ c: CGImage) -> UInt64? {
@@ -57,16 +68,16 @@ struct SimilarSet: Identifiable { let id: String; let best: PHAsset; let extra: 
         var h: UInt64 = 0; for y in 0..<8 { for x in 0..<8 { h = h << 1 | (px[y * 9 + x] > px[y * 9 + x + 1] ? 1 : 0) } }; return h
     }
     nonisolated static func compare(_ g: [PHAsset]) async -> SimilarSet? {
-        var prints: [(PHAsset, VNFeaturePrintObservation, UInt64)] = []
+        var prints: [(PHAsset, VNFeaturePrintObservation, UInt64, Double)] = []
         for a in g {
             guard let c = await PhotoLibrary.thumbnail(a, side: 300)?.cgImage, let h = outline(c) else { continue }
-            let r = VNGenerateImageFeaturePrintRequest(); try? VNImageRequestHandler(cgImage: c).perform([r]); if let o = r.results?.first { prints.append((a, o, h)) }
+            let r = VNGenerateImageFeaturePrintRequest(); try? VNImageRequestHandler(cgImage: c).perform([r]); if let o = r.results?.first { prints.append((a, o, h, sharpness(c))) }
         }
         guard let first = prints.first else { return nil }
         // Both checks must agree: what the picture shows, and how light and dark are laid out.
-        let near = prints.filter { p in var d: Float = 9; try? first.1.computeDistance(&d, to: p.1); return d < 0.35 && (first.2 ^ p.2).nonzeroBitCount <= 10 }.map(\.0)
-        guard near.count > 1, let best = near.first(where: \.isFavorite) ?? near.max(by: { $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight }) else { return nil }
-        let extra = near.filter { $0.localIdentifier != best.localIdentifier && !$0.isFavorite }
+        let near = prints.filter { p in var d: Float = 9; try? first.1.computeDistance(&d, to: p.1); return d < 0.35 && (first.2 ^ p.2).nonzeroBitCount <= 10 }
+        guard near.count > 1, let best = (near.first { $0.0.isFavorite } ?? near.max { $0.3 < $1.3 })?.0 else { return nil }
+        let extra = near.map(\.0).filter { $0.localIdentifier != best.localIdentifier && !$0.isFavorite }
         return extra.isEmpty ? nil : SimilarSet(id: best.localIdentifier, best: best, extra: extra)
     }
 }
@@ -77,6 +88,7 @@ struct CleanupView: View {
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.dismiss) private var dismiss
     @StateObject private var m = CleanupModel()
+    @State private var look: ViewerStart?
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -85,21 +97,25 @@ struct CleanupView: View {
                 VStack(spacing: 12) {
                     PageHeader(title: "تنظيف المساحة") { IconButton(icon: "xmark", label: "إغلاق") { dismiss() } }
                     if photos.ready {
-                        ZStack {
+                        if photos.status == .limited { MoreAccess() }
+                        if !m.everything.isEmpty { ZStack {
                             Ring(parts: [(m.total > 0 ? Double(m.chosenBytes) / Double(m.total) : 0, prefs.accentColor)], width: 13).animation(.snappy, value: m.chosenBytes)
                             VStack(spacing: 2) { Text(Fmt.size(m.chosenBytes)).font(.system(size: 27, weight: .semibold)); Text("من \(Fmt.size(m.total))").font(.footnote).foregroundStyle(Theme.dim) }
-                        }.frame(width: 166, height: 166)
+                        }.frame(width: 166, height: 166) }
                         if m.scanning { HStack(spacing: 10) { ProgressView(); Text("نفحص صورك على جوالك").font(.subheadline).foregroundStyle(Theme.dim) } }
                         if !m.large.isEmpty { group("فيديوهات كبيرة", "راجعها قبل الحذف", m.large) { tile($0, 190) } }
                         if !m.similar.isEmpty { similarGroup }
                         if !m.shots.isEmpty { group("لقطات شاشة", "أقدم من ثلاثة أشهر", m.shots) { tile($0, 92) } }
-                        if !m.scanning && m.everything.isEmpty { EmptyNote(icon: "sparkles", text: "لا يوجد شيء للتنظيف.") }
+                        if !m.scanning && m.everything.isEmpty { VStack(spacing: 12) { Image(systemName: "checkmark.circle.fill").font(.system(size: 60)).foregroundStyle(Theme.file); Text("لا يوجد شيء للتنظيف").font(.headline) }.padding(.vertical, 90) }
                     } else { PhotoAccess() }
                 }.padding(16).padding(.bottom, 90)
             }
-            if photos.ready { Button(m.chosen.isEmpty ? "اختر ما تريد حذفه" : "حذف \(Fmt.size(m.chosenBytes))") { remove() }.buttonStyle(MainButton()).disabled(m.chosen.isEmpty).padding(16) }
+            if photos.ready && !m.everything.isEmpty { Button(m.chosen.isEmpty ? "اختر ما تريد حذفه" : "حذف \(Fmt.size(m.chosenBytes))") { remove() }.buttonStyle(MainButton()).disabled(m.chosen.isEmpty).padding(16) }
         }
-        .onAppear { if photos.ready { m.scan(photos.assets) } }.onChange(of: photos.ready) { _, r in if r { m.scan(photos.assets) } }.onDisappear { m.stop() }
+        .fullScreenCover(item: $look) { l in
+            ZStack(alignment: .topLeading) { Color.black.ignoresSafeArea(); AssetPage(asset: l.assets[0], active: true) {}; GlassIcon(icon: "xmark", label: "إغلاق") { look = nil }.padding(14).accessibilityIdentifier("look-close") }.environment(\.layoutDirection, .rightToLeft)
+        }
+        .onAppear { if photos.ready && m.scanning && m.everything.isEmpty { m.scan(photos.assets) } }.onChange(of: photos.assets.isEmpty) { _, e in if !e { m.scan(photos.assets) } }.onChange(of: photos.ready) { _, r in if r { m.scan(photos.assets) } }.onDisappear { m.stop() }
         .tint(prefs.accentColor).environment(\.layoutDirection, .rightToLeft)
     }
     private func remove() {
@@ -120,17 +136,20 @@ struct CleanupView: View {
     }
     private var similarGroup: some View {
         VStack(spacing: 8) {
-            head("صور متشابهة", "الأولى في كل مجموعة هي الأفضل وتبقى", m.similar.flatMap(\.extra))
+            head("صور متشابهة", "نقترح إبقاء الأوضح. اضغط مطولًا على صورة لإبقائها بدلها", m.similar.flatMap(\.extra))
             ScrollView(.horizontal) { LazyHStack(spacing: 18) { ForEach(m.similar) { s in HStack(spacing: 6) {
-                AssetThumb(asset: s.best).frame(width: 92, height: 122).overlay(alignment: .bottomTrailing) { Badge(text: "تبقى") }.clipShape(RoundedRectangle(cornerRadius: 18)); ForEach(s.extra, id: \.localIdentifier) { tile($0, 92) }
+                AssetThumb(asset: s.best).frame(width: 92, height: 122).onTapGesture { look = ViewerStart(id: s.best.localIdentifier, assets: [s.best]) }.overlay(alignment: .bottomTrailing) { Badge(text: "تبقى") }.clipShape(RoundedRectangle(cornerRadius: 18)); ForEach(s.extra, id: \.localIdentifier) { a in tile(a, 92).contextMenu { Button("إبقاء هذه", systemImage: "checkmark") { m.keep(a, in: s) } } }
             } } }.padding(.horizontal, 16) }.scrollIndicators(.hidden).frame(height: 122)
         }.padding(.vertical, 14).card(0)
     }
     private func tile(_ a: PHAsset, _ w: CGFloat) -> some View {
         let on = m.picked.contains(a.localIdentifier)
-        return Button { if on { m.picked.remove(a.localIdentifier) } else { m.picked.insert(a.localIdentifier) }; prefs.tap() } label: {
-            AssetThumb(asset: a).frame(width: w, height: 122).overlay(alignment: .topTrailing) { CheckMark(on: on) }.overlay(alignment: .bottomLeading) { Badge(text: Fmt.size(m.sizes[a.localIdentifier] ?? 0)) }
+        return Button { look = ViewerStart(id: a.localIdentifier, assets: [a]) } label: {
+            AssetThumb(asset: a).frame(width: w, height: 122).overlay(alignment: .bottomLeading) { Badge(text: Fmt.size(m.sizes[a.localIdentifier] ?? 0)) }
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)).overlay { if on { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.tint, lineWidth: 3) } }
-        }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+        }.buttonStyle(.plain).accessibilityLabel("عرض، " + Fmt.day(a.creationDate ?? .now)).accessibilityIdentifier("cleanup-look")
+        .overlay(alignment: .topTrailing) {
+            Button { if on { m.picked.remove(a.localIdentifier) } else { m.picked.insert(a.localIdentifier) }; prefs.tap() } label: { CheckMark(on: on).frame(width: 46, height: 46).contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityLabel("تحديد للحذف").accessibilityAddTraits(on ? .isSelected : [])
+        }
     }
 }

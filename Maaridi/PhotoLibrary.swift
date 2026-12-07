@@ -1,5 +1,9 @@
+import AVFoundation
+import ImageIO
 import Photos
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum PhotoFilter: Hashable { case all, video, favorite }
 
@@ -10,15 +14,16 @@ struct PhotoSection: Identifiable { let id: String; let rows: [PhotoRow] }
     @Published private(set) var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published private(set) var assets: [PHAsset] = []
     private var registered = false
+    private var turn = 0
 
     var ready: Bool { status == .authorized || status == .limited }
     var photoCount: Int { assets.lazy.filter { $0.mediaType == .image }.count }
     var videos: [PHAsset] { assets.filter { $0.mediaType == .video } }
 
-    override init() { super.init(); if ready { start() } }
+    override init() { super.init(); Self.clearShares(); if ready { start() } }
 
     func request() async {
-        status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        status = await SystemPrompt.during { await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
         if ready { start() }
     }
 
@@ -31,8 +36,11 @@ struct PhotoSection: Identifiable { let id: String; let rows: [PhotoRow] }
         let o = PHFetchOptions()
         o.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         o.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
-        let r = PHAsset.fetchAssets(with: o)
-        assets = r.objects(at: IndexSet(integersIn: 0..<r.count))
+        turn += 1; let mine = turn
+        Task {
+            let l = await Task.detached(priority: .userInitiated) { let r = PHAsset.fetchAssets(with: o); return r.objects(at: IndexSet(integersIn: 0..<r.count)) }.value
+            if mine == turn { assets = l }
+        }
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) { Task { @MainActor in self.reload() } }
@@ -73,7 +81,7 @@ struct PhotoSection: Identifiable { let id: String; let rows: [PhotoRow] }
 
     /// iOS shows its own confirmation, and the items go to Recently Deleted.
     @discardableResult func delete(_ list: [PHAsset]) async -> Bool {
-        do { try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(list as NSArray) }; return true } catch { return false }
+        await SystemPrompt.during { do { try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(list as NSArray) }; return true } catch { return false } }
     }
 
     nonisolated static func asset(_ id: String) -> PHAsset? { PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject }
@@ -94,8 +102,31 @@ struct PhotoSection: Identifiable { let id: String; let rows: [PhotoRow] }
         let all = PHAssetResource.assetResources(for: a)
         let want: [PHAssetResourceType] = a.mediaType == .video ? [.fullSizeVideo, .video] : [.fullSizePhoto, .photo]
         guard let r = want.lazy.compactMap({ t in all.first { $0.type == t } }).first else { throw CocoaError(.fileNoSuchFile) }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString); try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = shares.appendingPathComponent(UUID().uuidString); try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent(r.originalFilename); try await write(r, to: url); return url
+    }
+
+    nonisolated static let shares = FileManager.default.temporaryDirectory.appendingPathComponent("Share")
+    nonisolated static func clearShares() { try? FileManager.default.removeItem(at: shares) }
+
+    /// Copies for sharing. With clean on, photos are redrawn without any metadata and videos lose their location.
+    nonisolated static func share(_ list: [PHAsset], clean: Bool) async throws -> [URL] {
+        clearShares(); var out: [URL] = []
+        for a in list {
+            let u = try await exportForSharing(a); guard clean else { out.append(u); continue }
+            if a.mediaType == .video {
+                let d = u.deletingPathExtension().appendingPathExtension("clean.mov")
+                guard let e = AVAssetExportSession(asset: AVURLAsset(url: u), presetName: AVAssetExportPresetPassthrough) else { throw CocoaError(.fileWriteUnknown) }
+                e.metadataItemFilter = .forSharing(); try await e.export(to: d, as: .mov); out.append(d)
+            } else {
+                let d = u.deletingPathExtension().appendingPathExtension("clean.jpg")
+                let o: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: max(a.pixelWidth, a.pixelHeight)]
+                guard let s = CGImageSourceCreateWithURL(u as CFURL, nil), let c = CGImageSourceCreateThumbnailAtIndex(s, 0, o as CFDictionary), let w = CGImageDestinationCreateWithURL(d as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { throw CocoaError(.fileReadCorruptFile) }
+                CGImageDestinationAddImage(w, c, [kCGImageDestinationLossyCompressionQuality: 0.93] as CFDictionary); guard CGImageDestinationFinalize(w) else { throw CocoaError(.fileWriteUnknown) }; out.append(d)
+            }
+            try? FileManager.default.removeItem(at: u)
+        }
+        return out
     }
 
     nonisolated static func avAsset(_ a: PHAsset) async -> AVAsset? {
@@ -158,5 +189,37 @@ struct PhotoAccess: View {
             .buttonStyle(MainButton())
         }
         .frame(maxWidth: .infinity).card(22)
+    }
+}
+
+/// Asks once whether location and other photo details should go along, then opens the share sheet.
+struct ShareFlow: ViewModifier {
+    @Binding var assets: [PHAsset]?
+    @State private var item: ShareItem?
+    @State private var busy = false
+    @State private var failed = false
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog("مشاركة", isPresented: Binding(get: { assets != nil && !busy }, set: { if !$0 && !busy { assets = nil } }), titleVisibility: .visible) {
+                Button("بدون الموقع") { go(true) }; Button("كما هي") { go(false) }; Button("إلغاء", role: .cancel) { assets = nil }
+            } message: { Text("الصور تحمل عادة مكان التقاطها.") }
+            .overlay { if busy { ProgressView().controlSize(.large).padding(26).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20)) } }
+            .sheet(item: $item) { ActivityView(urls: $0.urls) }
+            .alert("تعذّرت المشاركة", isPresented: $failed) { Button("حسنًا") {} } message: { Text("تحقق من الاتصال إذا كانت الصورة في iCloud.") }
+    }
+    private func go(_ clean: Bool) {
+        guard let l = assets else { return }; busy = true
+        Task { do { item = ShareItem(urls: try await PhotoLibrary.share(l, clean: clean)) } catch { failed = true }; assets = nil; busy = false }
+    }
+}
+
+struct MoreAccess: View {
+    var body: some View {
+        HStack { Text("معرضي يرى الصور التي اخترتها فقط").font(.subheadline); Spacer()
+            Button("اختيار المزيد") {
+                guard var top = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow?.rootViewController }).first else { return }
+                while let p = top.presentedViewController { top = p }
+                PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: top)
+            }.font(.subheadline.bold()).frame(minHeight: 44) }.padding(.horizontal, 14).card(2, radius: 18)
     }
 }

@@ -5,6 +5,14 @@ import UIKit
 
 /// Runs only with the -selftest launch argument in debug builds: makes a real Live Photo and round-trips the encryption.
 enum SelfTest {
+    /// -seedfiles fills the app's folder with nested sample files for the interface tests.
+    static func seed() {
+        #if DEBUG
+        guard CommandLine.arguments.contains("-seedfiles") else { return }
+        let r = FileStore.root, fm = FileManager.default; try? fm.createDirectory(at: r.appendingPathComponent("السفر/الفنادق"), withIntermediateDirectories: true); try? fm.createDirectory(at: r.appendingPathComponent("العمل"), withIntermediateDirectories: true)
+        for (p, t) in [("السفر/الفنادق/حجز الرياض.txt", "حجز"), ("السفر/خطة الرحلة.txt", "خطة"), ("أفكار.txt", "أفكار"), ("قائمة المشتريات.txt", "تمر\nهيل")] { try? t.write(to: r.appendingPathComponent(p), atomically: true, encoding: .utf8) }
+        #endif
+    }
     static func runIfAsked() async {
         #if DEBUG
         guard let i = CommandLine.arguments.firstIndex(of: "-selftest"), CommandLine.arguments.count > i + 1 else { return }
@@ -28,6 +36,12 @@ enum SelfTest {
                 var bad = try Data(contentsOf: enc); let same = try Data(contentsOf: back) == data; bad[bad.count - 3] ^= 1; try bad.write(to: enc); let caught = (try? VaultCrypto.decrypt(enc, to: back, key: key)) == nil
                 note("encryption \(n) bytes \(same && caught ? "ok" : "FAILED")")
             }
+            let vault = VaultStore(), secret = URL.cachesDirectory.appendingPathComponent("secret.txt"), text = Data("سر صغير".utf8); await vault.wipe()
+            try text.write(to: secret); try await vault.create("phrase-one"); try await vault.add(file: secret)
+            let copy = try await vault.backup(); await vault.wipe()
+            let wrong = (try? await vault.restoreBackup(copy, phrase: "nope-nope")) == nil, n = try await vault.restoreBackup(copy, phrase: "phrase-one"), one = try Data(contentsOf: try await vault.preview(await vault.items[0])) == text
+            await vault.wipe(); try await vault.create("phrase-two"); let merged = try await vault.restoreBackup(copy, phrase: "phrase-one"), two = try Data(contentsOf: try await vault.preview(await vault.items[0])) == text
+            note("vault backup \(wrong && n == 1 && one && merged == 1 && two ? "ok" : "FAILED \(wrong) \(n) \(one) \(merged) \(two)")"); await vault.wipe()
         } catch { note("FAILED \(error)") }
         note("end")
         #endif

@@ -68,14 +68,23 @@ struct GlassEdge: View {
 extension View {
     func card(_ padding: CGFloat = 16, radius: CGFloat = 24) -> some View {
         self.padding(padding)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .background { RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Theme.card).shadow(color: Color(0x2B4A5A, 0x000000, lightAlpha: 0.1, darkAlpha: 0), radius: 12, y: 6) }
             .overlay { GlassEdge(radius: radius) }
-            .shadow(color: Color(0x2B4A5A, 0x000000, lightAlpha: 0.1, darkAlpha: 0.2), radius: 12, y: 6)
     }
     func sheetStyle(_ detents: Set<PresentationDetent> = [.medium, .large]) -> some View {
         self.presentationDetents(detents).presentationCornerRadius(30).presentationDragIndicator(.visible)
             .presentationBackground { Sky() }
             .environment(\.layoutDirection, .rightToLeft).environment(\.locale, Fmt.locale)
+    }
+}
+
+/// The floating bars: glass, but solid enough to read over any photo.
+struct BarFill: View {
+    var radius: CGFloat = 30
+    var body: some View {
+        RoundedRectangle(cornerRadius: radius, style: .continuous).fill(.ultraThinMaterial)
+            .overlay { RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color(0xFFFFFF, 0x101B2F, lightAlpha: 0.8, darkAlpha: 0.72)) }
+            .overlay { GlassEdge(radius: radius) }.shadow(color: .black.opacity(0.14), radius: 16, y: 8)
     }
 }
 
@@ -130,6 +139,7 @@ struct GlassIcon: View {
 struct Segments<T: Hashable>: View {
     let items: [(T, String)]
     @Binding var value: T
+    @Namespace private var ns
     var body: some View {
         HStack(spacing: 2) {
             ForEach(items, id: \.0) { item in
@@ -137,7 +147,7 @@ struct Segments<T: Hashable>: View {
                     Text(item.1).font(.system(size: 14, weight: value == item.0 ? .semibold : .regular)).lineLimit(1)
                         .frame(maxWidth: .infinity).frame(height: 42)
                         .foregroundStyle(value == item.0 ? Theme.pillText : Theme.dim)
-                        .background { if value == item.0 { RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.pill) } }
+                        .background { if value == item.0 { RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.pill).matchedGeometryEffect(id: "pill", in: ns) } }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).accessibilityAddTraits(value == item.0 ? .isSelected : [])
@@ -191,7 +201,7 @@ struct EmptyNote: View {
     struct Item: Identifiable { let id = UUID(); let text: String; let undo: (() -> Void)? }
     @Published var item: Item?
     func show(_ text: String, undo: (() -> Void)? = nil) {
-        let new = Item(text: text, undo: undo); withAnimation(.snappy) { item = new }
+        let new = Item(text: text, undo: undo); withAnimation(.snappy) { item = new }; AccessibilityNotification.Announcement(text).post()
         Task { try? await Task.sleep(for: .seconds(undo == nil ? 3 : 5)); if item?.id == new.id { withAnimation { item = nil } } }
     }
 }
@@ -219,6 +229,15 @@ enum Fmt {
     static func day(_ d: Date) -> String { dayF.string(from: d) }
     static func month(_ d: Date) -> String { monthF.string(from: d) }
     static func long(_ d: Date) -> String { longF.string(from: d) }
+    private static let yearF = make("d MMMM yyyy")
+    static func full(_ d: Date) -> String { yearF.string(from: d) }
+    static let hijri: Calendar = { var c = Calendar(identifier: .islamicUmmAlQura); c.locale = Locale(identifier: "ar_SA@calendar=islamic-umalqura;numbers=latn"); c.firstWeekday = 1; return c }()
+    private static let hijriMonthF: DateFormatter = { let d = DateFormatter(); d.locale = hijri.locale; d.calendar = hijri; d.dateFormat = "MMMM yyyy"; return d }()
+    static func month(_ d: Date, hijri h: Bool) -> String { h ? hijriMonthF.string(from: d) : month(d) }
+    static func seconds(_ s: Double) -> String {
+        let r = (s * 10).rounded() / 10; guard r == r.rounded() else { return String(format: "%.1f ثانية", r) }
+        return r == 1 ? "ثانية" : r == 2 ? "ثانيتان" : "\(Int(r)) ثوانٍ"
+    }
     static func clock(_ d: Date) -> String { clockF.string(from: d) }
     static func size(_ b: Int64) -> String {
         let m = Double(b) / 1_000_000
@@ -240,15 +259,24 @@ enum Fmt {
     @AppStorage("appLock") var appLock = false
     @AppStorage("hideInSwitcher") var hideInSwitcher = true
     @AppStorage("album") var album = true
+    @AppStorage("hijri") var hijri = false
     var scheme: ColorScheme? { theme == "light" ? .light : theme == "dark" ? .dark : nil }
     var accentColor: Color { accent == "blue" ? Color(0x2F6DF6, 0x2F6DF6) : accent == "green" ? Color(0x1F7D52, 0x1F7D52) : Color(0xD5411C, 0xD5411C) }
     func tap() { if haptics { UIImpactFeedbackGenerator(style: .light).impactOccurred() } }
     func reset() { theme = "auto"; accent = "coral"; columns = 3; autoplay = true; extensions = true; clip = 3; haptics = true; hideInSwitcher = true; album = true }
 }
 
+/// True while iOS shows its own prompt over the app, so the privacy cover stays away.
+@MainActor enum SystemPrompt {
+    static var active = 0
+    static func during<T>(_ f: () async -> T) async -> T { active += 1; let r = await f(); try? await Task.sleep(for: .milliseconds(400)); active -= 1; return r }
+}
+
 enum Biometrics {
     static func authenticate(_ reason: String) async -> Bool {
-        (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) ?? false
+        await SystemPrompt.during { (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) ?? false }
     }
+    /// With no passcode on the iPhone nothing can be asked, so the app lock must not shut the owner out.
+    static var noPasscode: Bool { var e: NSError?; return !LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &e) && e?.code == LAError.passcodeNotSet.rawValue }
     static var available: Bool { LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) }
 }
