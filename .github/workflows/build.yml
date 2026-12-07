@@ -1,0 +1,43 @@
+name: Build
+on: { push: { branches: [main] }, workflow_dispatch: {} }
+permissions: { contents: write }
+concurrency: { group: build, cancel-in-progress: true }
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version && brew install xcodegen && xcodegen
+      - name: Build unsigned IPA
+        run: |
+          set -o pipefail
+          xcodebuild -project Maaridi.xcodeproj -scheme Maaridi -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build | tee build.log | grep -E "error:|BUILD" || { grep -E "error:" build.log | sort -u; exit 1; }
+          mkdir -p Payload && cp -R build/Build/Products/Release-iphoneos/Maaridi.app Payload/ && zip -qry Maaridi.ipa Payload && ls -la Maaridi.ipa
+      - uses: actions/upload-artifact@v4
+        with: { name: Maaridi-ipa, path: Maaridi.ipa }
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - name: Test in the simulator
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/maaridi-shots
+          ID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone') and 'Pro' in x['name'] and 'Max' not in x['name']][-1])")
+          xcrun simctl boot $ID; xcrun simctl bootstatus $ID
+          xcrun simctl addmedia $ID TestMedia/*
+          xcodebuild -project Maaridi.xcodeproj -scheme Maaridi -destination "id=$ID" -derivedDataPath build build-for-testing | tee build.log | grep -E "error:|BUILD|SUCCEEDED" || { grep "error:" build.log | sort -u; exit 1; }
+          xcrun simctl install $ID build/Build/Products/Debug-iphonesimulator/Maaridi.app
+          xcrun simctl privacy $ID grant photos com.aljohanei.maaridi
+          xcrun simctl launch $ID com.aljohanei.maaridi -selftest "$PWD/TestMedia/sea.mp4"
+          F="$(xcrun simctl get_app_container $ID com.aljohanei.maaridi data)/Library/Caches/selftest.txt"
+          for i in $(seq 60); do grep -q '^end' "$F" 2>/dev/null && break; sleep 2; done
+          cat "$F" | tee /tmp/maaridi-shots/selftest.txt
+          xcodebuild -project Maaridi.xcodeproj -scheme Maaridi -destination "id=$ID" -derivedDataPath build test-without-building 2>&1 | tee test.log | grep -E "error:|passed|failed|SUCCEEDED|FAILED" | tee /tmp/maaridi-shots/tests.txt || true
+          ! grep -q FAILED /tmp/maaridi-shots/selftest.txt && grep -q '^end' /tmp/maaridi-shots/selftest.txt && ! grep -qE "FAILED| failed " /tmp/maaridi-shots/tests.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-results, path: /tmp/maaridi-shots }

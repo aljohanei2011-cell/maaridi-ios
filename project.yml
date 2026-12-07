@@ -1,0 +1,50 @@
+name: Maaridi
+options:
+  deploymentTarget: { iOS: "18.0" }
+  developmentLanguage: ar
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  Maaridi:
+    type: application
+    platform: iOS
+    sources: [Maaridi]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aljohanei.maaridi
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: معرضي
+        CFBundleDevelopmentRegion: ar
+        CFBundleLocalizations: [ar]
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+        NSPhotoLibraryUsageDescription: يعرض معرضي صورك ومقاطعك، ويحفظ فيها الخلفيات الحية التي تصنعها.
+        NSPhotoLibraryAddUsageDescription: يحفظ معرضي الخلفيات الحية في صورك.
+        NSFaceIDUsageDescription: يفتح معرضي الخزنة الخاصة بـ Face ID.
+  MaaridiUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{ target: Maaridi }]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aljohanei.maaridi.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Maaridi:
+    build: { targets: { Maaridi: all, MaaridiUITests: [test] } }
+    test: { targets: [MaaridiUITests] }
