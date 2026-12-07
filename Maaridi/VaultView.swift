@@ -24,14 +24,14 @@ struct VaultGate<Content: View>: View {
                     Text("اكتب كلمة استرداد من 8 أحرف أو أكثر. تحتاجها عند الانتقال إلى آيفون جديد، أو إذا تعذّر Face ID. احفظها، فلا يمكن استعادتها.").font(.subheadline).foregroundStyle(Theme.dim).multilineTextAlignment(.center)
                     field("كلمة الاسترداد", $phrase); field("أعد كتابتها", $again)
                     Button("إنشاء الخزنة") { make() }.buttonStyle(MainButton()).disabled(phrase.count < 8 || busy).accessibilityIdentifier("vault-create")
-                    Button("استرجاع نسخة محفوظة") { restoring = true }.frame(minHeight: 44)
+                    Button("استرجاع نسخة محفوظة") { restoring = true }.foregroundStyle(Theme.ink).frame(minHeight: 44)
                     Text("حذف التطبيق من الآيفون يحذف الخزنة. احفظ نسخة احتياطية خارجه.").font(.footnote).foregroundStyle(Theme.danger).multilineTextAlignment(.center)
                 } else if usePhrase {
                     Text("افتح بكلمة الاسترداد").font(.title3.weight(.semibold)); field("كلمة الاسترداد", $phrase)
                     Button("فتح") { busy = true; Task { if await vault.unlock(phrase: phrase) { phrase = "" } else { note = "الكلمة غير صحيحة" }; busy = false } }.buttonStyle(MainButton()).disabled(phrase.isEmpty || busy).accessibilityIdentifier("vault-open")
                 } else {
                     Text("الخزنة مقفلة").font(.title3.weight(.semibold))
-                    Button("فتح الخزنة") { open() }.buttonStyle(MainButton()); Button("استخدام كلمة الاسترداد") { usePhrase = true }.frame(minHeight: 44)
+                    Button("فتح الخزنة") { open() }.buttonStyle(MainButton()); Button("استخدام كلمة الاسترداد") { usePhrase = true }.foregroundStyle(Theme.ink).frame(minHeight: 44)
                 }
                 if busy { ProgressView() }
                 if let note { Text(note).font(.subheadline).foregroundStyle(Theme.danger) }

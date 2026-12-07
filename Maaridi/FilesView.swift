@@ -214,7 +214,7 @@ struct FileThumb: View {
     var body: some View {
         Group {
             if entry.isDir { FolderIcon(pages: min(2, entry.count)).scaleEffect(side / 54) }
-            else if let image { Image(uiImage: image).resizable().scaledToFill().frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: side * 0.26, style: .continuous)) }
+            else if let image { Image(uiImage: image).resizable().scaledToFill().frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: side * 0.26, style: .continuous)).overlay { RoundedRectangle(cornerRadius: side * 0.26, style: .continuous).strokeBorder(Theme.line) } }
             else { Text(entry.cloud ? "☁︎" : entry.ext.isEmpty ? "ملف" : entry.ext).font(.system(size: max(12, side * 0.2), weight: .semibold)).frame(width: side, height: side).background(Theme.fill, in: RoundedRectangle(cornerRadius: side * 0.3, style: .continuous)) }
         }
         .frame(width: side, height: side)

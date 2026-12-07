@@ -181,7 +181,7 @@ struct CalendarSheet: View {
         .tint(prefs.accentColor)
         .onAppear { marked = Set(assets.compactMap { $0.creationDate.map { Fmt.calendar.startOfDay(for: $0) } }) }
     }
-    /// Season chips use the year that is on screen. Dates follow the Umm al-Qura calendar.
+    /// Season chips use the year on screen, or the one before when that season has not come yet. Dates follow the Umm al-Qura calendar.
     private var seasons: some View {
         HStack(spacing: 6) {
             season("رمضان", 9, 1, nil); season("عيد الفطر", 10, 1, 4); season("الحج", 12, 8, 13); season("عيد الأضحى", 12, 10, 13)
@@ -189,7 +189,8 @@ struct CalendarSheet: View {
     }
     private func season(_ t: String, _ m: Int, _ a: Int, _ b: Int?) -> some View {
         Button {
-            let y = Fmt.hijri.component(.year, from: first)
+            var y = Fmt.hijri.component(.year, from: first)
+            if let s = Fmt.hijri.date(from: DateComponents(year: y, month: m, day: a)), s > .now { y -= 1 }
             guard let s = Fmt.hijri.date(from: DateComponents(year: y, month: m, day: a)), let n = Fmt.hijri.range(of: .day, in: .month, for: s)?.count, let e = Fmt.hijri.date(from: DateComponents(year: y, month: m, day: b ?? n)) else { return }
             from = s; to = e; month = s
         } label: { Text(t).font(.footnote.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity).frame(height: 44).background(Theme.fill, in: RoundedRectangle(cornerRadius: 14)).overlay { GlassEdge(radius: 14) } }.buttonStyle(.plain)

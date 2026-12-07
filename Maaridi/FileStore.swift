@@ -66,7 +66,7 @@ struct TrashItem: Identifiable, Codable, Hashable { var id = UUID(); var name: S
 
     nonisolated static func list(_ dir: URL) throws -> [Entry] {
         var out: [Entry] = [], inner: Error?, outer: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: dir, options: .withoutChanges, error: &outer) { d in
+        func read(_ d: URL) {
             do {
                 for u in try FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: nil) {
                     let n = u.lastPathComponent
@@ -75,6 +75,8 @@ struct TrashItem: Identifiable, Codable, Hashable { var id = UUID(); var name: S
                 }
             } catch { inner = error }
         }
+        // Only folders outside the app need to be coordinated with iCloud and other apps.
+        if owns(dir) { read(dir) } else { NSFileCoordinator().coordinate(readingItemAt: dir, options: .withoutChanges, error: &outer, byAccessor: read) }
         if let e = outer ?? inner { throw e }
         return out
     }
