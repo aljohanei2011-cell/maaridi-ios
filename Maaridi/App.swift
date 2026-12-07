@@ -35,10 +35,9 @@ struct RootView: View {
     @EnvironmentObject private var files: FileStore
     @EnvironmentObject private var vault: VaultStore
     @EnvironmentObject private var toast: ToastCenter
-    @Environment(\.scenePhase) private var phase
     @State private var tab = AppTab.home
-    @State private var locked = false
     @State private var selecting = false
+    @State private var cover = Cover()
 
     var body: some View {
         ZStack {
@@ -57,30 +56,12 @@ struct RootView: View {
             .padding(.horizontal, 14).padding(.bottom, 4)
             .ignoresSafeArea(.keyboard)
         }
-        .overlay { if covered { cover } }
-        .onAppear { locked = prefs.appLock; if locked { unlock() } }
-        .onChange(of: phase) { _, p in
-            if p == .background { vault.lock(); if prefs.appLock { locked = true } }
-            if p == .active { files.reload(); if locked { unlock() } }
+        .onAppear { if prefs.appLock { cover.show(locked: true, prefs) } }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            vault.lock(); if prefs.appLock || prefs.hideInSwitcher { cover.show(locked: prefs.appLock, prefs) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in files.reload(); cover.wake() }
         .onChange(of: tab) { prefs.tap() }
-    }
-
-    private var covered: Bool { locked || (prefs.hideInSwitcher && phase == .background) }
-
-    private var cover: some View {
-        ZStack {
-            Sky()
-            VStack(spacing: 18) {
-                LockBadge(size: 72)
-                Text("معرضي").font(.title.weight(.semibold))
-                if locked { Button("فتح التطبيق") { unlock() }.buttonStyle(MainButton()).frame(width: 220) }
-            }
-        }
-    }
-
-    private func unlock() {
-        Task { if await Biometrics.authenticate("فتح معرضي") { locked = false } }
     }
 
     private var bar: some View {
@@ -106,5 +87,47 @@ struct RootView: View {
         .overlay { GlassEdge(radius: 30) }
         .shadow(color: .black.opacity(0.14), radius: 16, y: 8)
         .animation(.snappy(duration: 0.25), value: tab)
+    }
+}
+
+/// Sits in its own window, so it also hides open sheets and full-screen views.
+@MainActor final class Cover {
+    private var window: UIWindow?
+    private var locked = false
+    private var asking = false
+
+    func show(locked: Bool, _ prefs: Prefs) {
+        self.locked = self.locked || locked
+        if window == nil {
+            guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+            let w = UIWindow(windowScene: scene); w.windowLevel = .alert + 1; window = w
+            if prefs.theme != "auto" { w.overrideUserInterfaceStyle = prefs.theme == "dark" ? .dark : .light }
+        }
+        window?.rootViewController = UIHostingController(rootView: CoverView(locked: self.locked) { [weak self] in self?.wake() }.environmentObject(prefs))
+        window?.isHidden = false
+        if locked, UIApplication.shared.applicationState != .background { wake() }
+    }
+    func wake() {
+        guard window != nil, !asking else { return }
+        guard locked else { hide(); return }
+        asking = true
+        Task { let ok = await Biometrics.authenticate("فتح معرضي"); asking = false; if ok { locked = false; hide() } }
+    }
+    private func hide() { window?.isHidden = true; window = nil }
+}
+
+private struct CoverView: View {
+    let locked: Bool
+    let open: () -> Void
+    var body: some View {
+        ZStack {
+            Sky()
+            VStack(spacing: 18) {
+                LockBadge(size: 72)
+                Text("معرضي").font(.title.weight(.semibold))
+                if locked { Button("فتح التطبيق", action: open).buttonStyle(MainButton()).frame(width: 220) }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
     }
 }

@@ -46,14 +46,25 @@ struct SimilarSet: Identifiable { let id: String; let best: PHAsset; let extra: 
         }
         if run.count > 1 { out.append(run) }; return out
     }
+    /// A 64-bit outline of the picture: is each cell brighter than the one beside it?
+    nonisolated static func outline(_ c: CGImage) -> UInt64? {
+        var px = [UInt8](repeating: 0, count: 72)
+        let ok = px.withUnsafeMutableBytes { b -> Bool in
+            guard let x = CGContext(data: b.baseAddress, width: 9, height: 8, bitsPerComponent: 8, bytesPerRow: 9, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            x.interpolationQuality = .high; x.draw(c, in: CGRect(x: 0, y: 0, width: 9, height: 8)); return true
+        }
+        guard ok else { return nil }
+        var h: UInt64 = 0; for y in 0..<8 { for x in 0..<8 { h = h << 1 | (px[y * 9 + x] > px[y * 9 + x + 1] ? 1 : 0) } }; return h
+    }
     nonisolated static func compare(_ g: [PHAsset]) async -> SimilarSet? {
-        var prints: [(PHAsset, VNFeaturePrintObservation)] = []
+        var prints: [(PHAsset, VNFeaturePrintObservation, UInt64)] = []
         for a in g {
-            guard let c = await PhotoLibrary.thumbnail(a, side: 300)?.cgImage else { continue }
-            let r = VNGenerateImageFeaturePrintRequest(); try? VNImageRequestHandler(cgImage: c).perform([r]); if let o = r.results?.first { prints.append((a, o)) }
+            guard let c = await PhotoLibrary.thumbnail(a, side: 300)?.cgImage, let h = outline(c) else { continue }
+            let r = VNGenerateImageFeaturePrintRequest(); try? VNImageRequestHandler(cgImage: c).perform([r]); if let o = r.results?.first { prints.append((a, o, h)) }
         }
         guard let first = prints.first else { return nil }
-        let near = prints.filter { p in var d: Float = 9; try? first.1.computeDistance(&d, to: p.1); return d < 0.35 }.map(\.0)
+        // Both checks must agree: what the picture shows, and how light and dark are laid out.
+        let near = prints.filter { p in var d: Float = 9; try? first.1.computeDistance(&d, to: p.1); return d < 0.35 && (first.2 ^ p.2).nonzeroBitCount <= 10 }.map(\.0)
         guard near.count > 1, let best = near.first(where: \.isFavorite) ?? near.max(by: { $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight }) else { return nil }
         let extra = near.filter { $0.localIdentifier != best.localIdentifier && !$0.isFavorite }
         return extra.isEmpty ? nil : SimilarSet(id: best.localIdentifier, best: best, extra: extra)
