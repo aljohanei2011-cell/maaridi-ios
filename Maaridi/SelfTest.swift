@@ -36,7 +36,7 @@ enum SelfTest {
                 var bad = try Data(contentsOf: enc); let same = try Data(contentsOf: back) == data; bad[bad.count - 3] ^= 1; try bad.write(to: enc); let caught = (try? VaultCrypto.decrypt(enc, to: back, key: key)) == nil
                 note("encryption \(n) bytes \(same && caught ? "ok" : "FAILED")")
             }
-            let vault = VaultStore(), secret = URL.cachesDirectory.appendingPathComponent("secret.txt"), text = Data("سر صغير".utf8); await vault.wipe()
+            let vault = await VaultStore(), secret = URL.cachesDirectory.appendingPathComponent("secret.txt"), text = Data("سر صغير".utf8); await vault.wipe()
             try text.write(to: secret); try await vault.create("phrase-one"); try await vault.add(file: secret)
             let copy = try await vault.backup(); await vault.wipe()
             let wrong = (try? await vault.restoreBackup(copy, phrase: "nope-nope")) == nil, n = try await vault.restoreBackup(copy, phrase: "phrase-one"), one = try Data(contentsOf: try await vault.preview(await vault.items[0])) == text
