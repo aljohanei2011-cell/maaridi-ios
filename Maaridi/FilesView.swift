@@ -219,7 +219,7 @@ struct FileThumb: View {
         }
         .frame(width: side, height: side)
         .task(id: entry) {
-            guard !entry.isDir, !entry.cloud else { return }
+            guard !entry.isDir, !entry.cloud, entry.ext != "TXT" else { return }
             let r = QLThumbnailGenerator.Request(fileAt: entry.url, size: CGSize(width: side, height: side), scale: 3, representationTypes: .thumbnail)
             image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: r).uiImage
         }

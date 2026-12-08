@@ -83,7 +83,8 @@ struct VaultView: View {
         }
         .quickLookPreview($preview).onDisappear { vault.lock() }.onChange(of: vault.isOpen) { _, o in if !o { preview = nil } }
         .fileMover(isPresented: $saving, file: backup) { r in
-            if case .success = r { title = "حُفظت النسخة"; note = "تفتحها كلمة الاسترداد فقط. احفظها في iCloud أو جهاز آخر، لا داخل مجلد معرضي." } else if let b = backup { try? FileManager.default.removeItem(at: b) }
+            if case .success(let u) = r, FileStore.owns(u) { title = "انقل النسخة إلى مكان آخر"; note = "حفظتها داخل مجلد معرضي، وستضيع إذا حُذف التطبيق. افتح الملفات وانقلها إلى iCloud أو جهاز آخر."; files.reload() }
+            else if case .success = r { title = "حُفظت النسخة"; note = "تفتحها كلمة الاسترداد فقط. تبقى معك حتى لو حُذف التطبيق." } else if let b = backup { try? FileManager.default.removeItem(at: b) }
         }
         .sheet(isPresented: $restoring) { RestoreBackupView().sheetStyle([.medium, .large]) }
         .alert("كلمة استرداد جديدة", isPresented: $asking) { TextField("8 أحرف أو أكثر", text: $phrase); Button("حفظ") { let p = phrase; phrase = ""; if p.count < 8 { title = "لم تتغير الكلمة"; note = "اكتب 8 أحرف أو أكثر." } else { work { try await vault.changePhrase(p); title = "تغيّرت الكلمة"; note = "النسخ الاحتياطية القديمة تفتح بالكلمة القديمة." } } }; Button("إلغاء", role: .cancel) {} }
