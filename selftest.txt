@@ -1,0 +1,8 @@
+video 1080x1920 fps 60 length 0.917 metadata tracks 2
+live photo pair ok
+encryption 0 bytes ok
+encryption 1 bytes ok
+encryption 2097152 bytes ok
+encryption 5242887 bytes ok
+vault backup ok
+end
